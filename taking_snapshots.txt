@@ -1,0 +1,141 @@
+# Snapshots From the Headset to the Laptop (Agent Camera)
+
+Plan and research notes (July 2026) for a future add-on to the
+laptop-to-headset spawning project: the headset user pushes a button, a
+snapshot of the virtual scene is captured, and the picture appears on the
+laptop. Builds on the same Firebase relay as the spawn test
+(laptop-spawn-test-steps.md), flowing in the opposite direction.
+
+Source: local Figmin XR scripting reference (SKILL.md), sections
+ObjectType.AGENT, Component: agent, Component: app.
+
+
+## Verdict
+
+Feasible, with one hard constraint: it only works while an MCP agent session
+is live. The camera is MCP-gated, but the pictures are not — once captured,
+an image is plain base64 data that a script can upload anywhere, including
+our existing Firebase Realtime Database.
+
+
+## What is and isn't locked into MCP
+
+LOCKED (per SKILL.md):
+- ObjectType.AGENT (the camera object) and its `agent` component are
+  "MCP sessions only". A normal deployed spatial app CANNOT create one.
+- Agent objects are local-only, not networked, no scenePersistent, and are
+  destroyed the moment the MCP session ends.
+- There is NO other screenshot / render-capture API documented for regular
+  spatial apps. Without an MCP session there is no way to get these images.
+
+NOT LOCKED:
+- captureView(resolution, quality) resolves to a plain JS object
+  {format, data} with the image as a base64 string. console.image() (as in
+  the docs examples) is just one consumer of it — the same string can be
+  fetch()-PUT to a Firebase path like any other data.
+- Captures render virtual objects over a solid backgroundColor — no
+  passthrough camera feed, so no real-world imagery leaves the headset
+  (privacy-friendly by construction).
+
+
+## Key insight: the button does not go through the AI
+
+"The MCP" is just a persistent JavaScript context running inside Figmin.
+The AI agent (Claude via the bridge) uses it to create the camera and
+register handlers ONCE — but the handlers are ordinary JS that keeps
+running in the headset. The flow is NOT:
+
+    button -> message to Claude -> Claude captures
+
+It is:
+
+    Claude wires up (once):  button -> captureView -> fetch PUT to Firebase
+    Then the button works on its own for the rest of the session.
+
+No per-snapshot AI involvement, no per-snapshot latency beyond the upload.
+
+
+## Architecture
+
+1. SETUP SCRIPT (run once per session through the MCP bridge):
+   - create the AGENT camera object
+   - define snapAndUpload():
+       const img = await agentObj.agent.captureView(512, 80);
+       fetch('<DATABASE_URL>/agentview-<nonce>.json', {
+           method: 'PUT',
+           body: JSON.stringify({ format: img.format, data: img.data,
+                                  ts: Date.now() })
+       });
+   - wire snapAndUpload() to a headset-side trigger (below)
+
+2. LAPTOP VIEWER PAGE — static page (same Firebase Hosting site), polls the
+   agentview path every 1-2s; when ts changes, renders
+   <img src="data:image/<format>;base64,<data>">.
+
+3. RELAY — same Firebase RTDB, one more obscurely-named path, same
+   rules pattern as /spawn-x7k2f.
+
+Size sanity: a 512px JPEG at quality 80 is ~40-130 KB as base64. Trivial
+for RTDB per write; on-demand stills are far below free-tier limits. This
+is stills-on-demand, NOT video — streaming at frame rate would hammer the
+headset and chew through the Spark tier's 10 GB/month (~100 KB/capture).
+
+
+## Trigger options (all documented machinery)
+
+a) BUTTON PANEL IN THE SCENE — the MCP session runs in an app context
+   (figmin.getAppObject() works there; the docs' own agent examples register
+   onMessage on it). The agent spawns a small APP object via
+   createObject(APP) + loadHTML with one big "Snap" button; the button's
+   click handler does
+   sendMessage({action:"snap"}, figmin.MessageRecipient.ALL, <mcpAppName>),
+   and the MCP context's onMessage handler runs snapAndUpload(). No polling.
+
+b) PHYSICAL CONTROLLER BUTTON — MCP script calls enableInputConnect();
+   user connects, update loop watches
+   figmin.getInputDown(figmin.InputCode.A) -> snapAndUpload().
+   Literally "push A, picture appears on the laptop".
+
+c) 3D SHUTTER OBJECT — a floating object with onTriggerEnter or grab
+   callbacks (onGrabChanged); poke it to take a picture. Whimsical, same idea.
+
+Refinement worth doing: on each press, first move the agent camera to the
+user's head pose (getPlayerBodypart(player, figmin.BodypartType.HEAD) gives
+position/rotation) before capturing. The laptop then shows roughly what the
+headset user is looking at (virtual content only), instead of a fixed
+tripod view. Note agent objects don't support addComponent and parenting is
+undocumented for them — reposition per-snap rather than trying to attach
+the camera to the head.
+
+
+## Caveats / assumptions to smoke-test
+
+1. SESSION LIFETIME is the hard constraint. Camera, button wiring, and
+   pipeline all evaporate when the MCP session ends. The button makes
+   snapshots self-serve DURING a session; it does not remove the need for
+   one. This can never be a standalone always-on scene monitor.
+2. UNVERIFIED ASSUMPTION: the MCP script context keeps executing registered
+   callbacks between agent interactions (while the AI is idle). Everything
+   in the docs implies yes (setUpdateFunction, onMessage, the pattern of
+   stashing window.agentObj as a session-long global only make sense if the
+   context persists) — but verify with a two-minute test before building:
+   register a handler, let the agent go idle, push the button.
+3. fetch() from the MCP script context — same class of assumption as
+   pitfall #1 in spawning_objects_from_laptop.txt. The spawn test verifies
+   fetch() from a deployed spatial app; assume-but-confirm it also holds in
+   the MCP context.
+4. Rules: the agentview path must be world-writable for the headset and
+   world-readable for the laptop — same obscure-path tradeoff as the spawn
+   channel. Worst case here is slightly worse than the spawn channel
+   (someone who learns the path could see snapshots of your VIRTUAL scene,
+   or overwrite them) — still acceptable for a personal experiment, and
+   captures never include the real room.
+
+
+## Relation to the spawn test project
+
+Reuses everything: same Firebase project, same hosting site (just add a
+second static page), same rules pattern (one more obscure path), same
+poll-on-ts-change client logic — mirrored so the headset writes and the
+laptop reads. The one-time setup script run by the agent at session start
+is the only genuinely new component.

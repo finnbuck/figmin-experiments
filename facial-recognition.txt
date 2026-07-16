@@ -1,0 +1,131 @@
+Facial Recognition in Figmin XR
+=================================
+
+## Concept
+Use face detection and recognition to identify people in the environment from within a Figmin
+spatial app, then incorporate results (e.g. displaying a name or label) into the XR scene.
+
+Enrollment: capture selfies via webcam → compute face embeddings → store for later comparison.
+Recognition: grab a camera frame from within the Figmin app → detect faces → compare embeddings
+→ spawn TEXT3D or other objects with the result.
+
+
+## Architecture (Recommended)
+
+Use face-api.js (https://github.com/justadudewhohacks/face-api.js/) — a pure browser ML
+library based on TensorFlow.js. Runs entirely client-side: no API keys, no CORS issues,
+no privacy concerns (images never leave the device). ~6MB of model weights via CDN.
+
+- Face detection: TinyFaceDetector
+- Face embedding: 128-dimensional descriptor per face
+- Recognition: FaceMatcher (Euclidean distance comparison, threshold ~0.6)
+
+Enrollment workflow:
+  1. Capture selfies via getUserMedia on a regular computer
+  2. Compute face embeddings with face-api.js
+  3. Store descriptors in localStorage (single device) or a hosted static JSON on GitHub Pages
+     (pushed once, fetched at runtime — GitHub Pages is static so no POST endpoint)
+
+Recognition loop (inside Figmin spatial app):
+  1. Grab a canvas frame from the live camera stream
+  2. Run faceapi.detectSingleFace().withFaceLandmarks().withFaceDescriptor()
+  3. Compare against stored descriptors with FaceMatcher
+  4. Call figmin.createObject(ObjectType.TEXT3D, { text: recognizedName }) to show result in scene
+
+
+## Quick Proof-of-Concept (validate pipeline in ~10 min)
+
+Host this HTML via `python -m http.server 8000`, load in Figmin browser at 192.168.x.x:8000,
+deploy as spatial app:
+
+  <!DOCTYPE html>
+  <html>
+  <head>
+    <meta name="figmin">
+    <script src="https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js"></script>
+  </head>
+  <body style="background:#111;color:#eee;font-family:monospace;padding:20px">
+    <video id="v" width="320" height="240" autoplay muted></video>
+    <div id="out">Loading models...</div>
+    <script>
+      document.addEventListener("FigminReady", async () => {
+        await faceapi.nets.tinyFaceDetector.loadFromUri(
+          "https://cdn.jsdelivr.net/gh/justadudewhohacks/face-api.js/weights"
+        );
+        document.getElementById("out").textContent = "Models loaded";
+        const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+        const video = document.getElementById("v");
+        video.srcObject = stream;
+        await new Promise(r => video.onloadeddata = r);
+        setInterval(async () => {
+          const det = await faceapi.detectSingleFace(
+            video, new faceapi.TinyFaceDetectorOptions()
+          );
+          const msg = det ? `Face detected — score: ${det.score.toFixed(2)}` : "No face";
+          document.getElementById("out").textContent = msg;
+          figmin.print(msg);
+        }, 1000);
+      });
+    </script>
+  </body>
+  </html>
+
+If figmin.print() toasts appear with face scores, the whole pipeline is validated.
+
+
+## Platform Notes
+
+### Steam / PC (Figmin desktop version)
+Fully viable. getUserMedia works with a regular USB webcam. Best platform to develop and
+test on before moving to Quest.
+
+### Meta Quest 3
+Not a hard no, but requires testing. Key points:
+
+- Quest 3 has outward-facing COLOR cameras (used for mixed reality passthrough). These face
+  into the room, which is useful for recognizing people STANDING IN FRONT OF the wearer —
+  not the wearer themselves (no inward camera on Quest 3).
+
+- Figmin's JavaScript API has NO camera access. agent.captureView() is a virtual scene
+  camera for MCP sessions only — useless here.
+
+- getUserMedia inside Figmin's browser on Quest: UNCERTAIN. May or may not enumerate the
+  passthrough cameras as video devices. Must be tested.
+
+- WebXR Raw Camera Access: Meta Quest Browser has experimental XRRawCameraAccess support,
+  but whether Figmin's environment exposes WebXR is unknown.
+
+Test to run on Quest before committing to this platform:
+
+  document.addEventListener("FigminReady", async () => {
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const cameras = devices.filter(d => d.kind === "videoinput");
+      document.getElementById("out").textContent =
+        cameras.length ? JSON.stringify(cameras.map(c => c.label)) : "no cameras found";
+    } catch(e) {
+      document.getElementById("out").textContent = "error: " + e.message;
+    }
+  });
+
+  If camera labels come back → getUserMedia is viable, proceed.
+  If nothing / error → need companion device approach.
+
+Companion device fallback (if Quest camera access fails):
+  - Run a face recognition web app on a phone or tablet
+  - Phone recognizes faces via its own camera
+  - Posts result to a small relay server (e.g. a free Cloudflare Worker or Vercel function)
+  - Figmin app polls that endpoint via fetch() and spawns TEXT3D with the result
+
+
+## Pitfalls Summary
+
+| Pitfall                              | Impact  | Mitigation                                      |
+|--------------------------------------|---------|-------------------------------------------------|
+| Quest passthrough not web-accessible | Blocks  | Test getUserMedia; fall back to companion device|
+| No inward camera on Quest 3          | Design  | Recognize people in front of wearer, not wearer |
+| Figmin has no camera API             | Fixed   | Use browser getUserMedia, not Figmin API        |
+| face-api.js inference ~100-300ms     | Latency | Throttle to 1-2 Hz                              |
+| GitHub Pages is static (no POST)     | Storage | Enrollment is offline; push JSON asset once     |
+| Embedding threshold tuning           | Accuracy| Start at 0.6, tighten after testing             |
+| API keys exposed in frontend         | Security| Don't use cloud APIs; use face-api.js client-side|

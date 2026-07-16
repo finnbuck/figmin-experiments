@@ -1,0 +1,144 @@
+# Spawning Objects From a Laptop into Figmin XR
+
+Plan and research notes (July 2026) for letting a person on a laptop — outside
+the Figmin XR experience — pick 3D models from a curated library and have them
+appear immediately in the headset user's Figmin XR scene.
+
+Sources: local Figmin XR scripting reference (SKILL.md) and
+https://www.figmin.com/api/documentation.html
+
+
+## Verdict
+
+Feasible. Figmin has NO built-in API for talking to devices outside the
+session (`sendMessage`/`onMessage` only works between Figmin app instances in
+the same multiplayer session), so the laptop and headset meet through a shared
+web channel instead. All the pieces on the Figmin side are documented and
+supported:
+
+- A spatial app is just an HTML page with JS running in Figmin's embedded
+  browser, deployed into the scene. It keeps running and can create objects at
+  any time.
+- `figmin.createObject(figmin.ObjectType.MODEL3D, { url: "...glb", ... })`
+  loads a GLB model from any URL into the scene.
+- The dev docs show the headset loading pages from a LAN web server, which
+  confirms the embedded browser does ordinary network I/O.
+
+
+## Architecture (three parts)
+
+1. SPATIAL APP (headset) — deployed in Figmin XR. Polls a JSON endpoint every
+   1-2 seconds. When it sees a new selection { url, ts }, it calls
+   createObject(MODEL3D, ...) at figmin.getWindowSpawnPosition(...) or in
+   front of the camera.
+
+2. CONTROLLER PAGE (laptop) — ordinary web page showing the curated model
+   catalog with thumbnails. Clicking one writes the selection to the channel.
+
+3. RELAY (the shared channel) — Firebase Realtime Database, used in plain
+   REST mode. No SDK, no server code.
+
+
+## Decided approach: Firebase RTDB via REST polling
+
+Every path in a Realtime Database is a plain HTTPS/JSON endpoint:
+
+- Laptop writes:
+    fetch('https://YOURPROJECT.firebaseio.com/spawn.json', {
+        method: 'PUT',
+        body: JSON.stringify({ url: modelUrl, ts: Date.now() })
+    })
+
+- Headset polls every 1-2s:
+    fetch('https://YOURPROJECT.firebaseio.com/spawn.json')
+  and spawns if ts is newer than the last one it handled.
+
+That is the entire backend (~20 lines of client code total). One-time setup
+(~20-30 min): create Firebase project, enable Realtime Database, set rules.
+For a personal project, open read/write on one obscurely-named path
+(e.g. /spawn-x7k2f) is a pragmatic start — worst case someone who knows the
+URL makes a model appear in the room.
+
+Why Firebase over the alternatives:
+- vs DIY relay on a free cloud tier (Render/Fly): free tiers sleep and
+  cold-start for 30-60s, which looks exactly like "I clicked and nothing
+  happened". Firebase is always-on; nothing of ours can be asleep or crashed.
+- vs LAN server on the laptop: LAN is simple and fast but breaks with DHCP
+  changes, firewalls, http-only, and different networks. Firebase works
+  identically anywhere.
+- Reliability comes from Firebase being STATE, not a message stream. The
+  laptop writes "current selection is X"; if the headset app was asleep or
+  mid-reload, the next poll still sees X. Nothing is ever missed, at worst
+  late. Re-sending is effectively what every poll does.
+
+Latency: ~0.5-1s average with 1-2s polling, plus GLB download time (which
+dominates perceived latency anyway).
+
+Optional upgrade if snappier feel is ever wanted: swap the polling loop for
+the Firebase SDK's on('value') listener (two CDN script tags + ~5 lines) for
+~100-300ms push latency. The SDK auto-falls-back from WebSockets to
+long-polling. Same backend, no migration.
+
+
+## Hosting requirements
+
+- Spatial app HTML: needs NO hosting. Figmin embeds the file directly when
+  offered as a download to its browser. During development, serve it from a
+  LAN server (python -m http.server 8000) for instant reloads. Embedded HTML
+  cannot be updated after publishing — host on a real HTTPS server if
+  post-release iteration matters. Never publish an app pointing at a
+  192.168.x.x address.
+- Controller page: any static host (GitHub Pages, Netlify) or even opened
+  locally on the laptop.
+- Model library (curated GLBs): any HTTPS host with permissive CORS —
+  Firebase Hosting, S3, GitHub raw, etc.
+
+
+## Pitfalls checklist
+
+1. UNVERIFIED ASSUMPTION: fetch() from a deployed spatial app. Nothing in the
+   docs forbids it and everything suggests a normal browser view, but smoke-
+   test a fetch() from a deployed spatial app FIRST, before building anything.
+2. Mixed content: keep everything HTTPS (Firebase REST already is).
+3. CORS: RTDB REST API is CORS-open. Model host needs permissive CORS until
+   tested (the engine's native GLB loader may bypass CORS, but don't assume).
+4. GLB only, direct URLs only. No GLTF. A Sketchfab page link won't work —
+   needs a raw .glb download URL. Hence the curated library.
+5. Quest performance: mind poly count / texture size. "Immediately" really
+   means "after download + parse"; a 50 MB model takes seconds. Queue spawns
+   rather than loading many large GLBs concurrently.
+6. Lifecycle: onStart is NOT guaranteed to fire (models can silently fail or
+   hang in LOADING). Register onError. Never await lifecycle events.
+   Accepted for this project: loading need not be bulletproof — the headset
+   person can ask the laptop person to click again.
+7. Persistence: script-created objects are destroyed when the script ends
+   unless scenePersistent: true. For a "decorate the room" tool, probably
+   want scenePersistent: true.
+8. The spatial app must be running to poll. Headset asleep / app closed =
+   nothing listens. Firebase's state semantics make this self-healing on
+   reconnect.
+9. Master client: only the master can create objects. Single-player headset
+   use is always fine; in multiplayer, the headset that deployed the app must
+   do the spawning.
+
+## Design tip
+
+Have the laptop write a monotonically increasing ts (or random nonce)
+alongside the URL, and have the headset remember the last ts it spawned.
+Clicking the same model twice writes a new ts, so "send it again" naturally
+spawns a fresh copy instead of being deduplicated.
+
+
+## Alternative considered (rejected for this use case)
+
+Run the Steam 2D version of Figmin XR on the laptop and join the headset's
+multiplayer session; a figmin-sync'd picker UI relays clicks to the master.
+Zero servers and fully documented, but requires Figmin installed on the
+laptop — doesn't satisfy "laptop outside the experience".
+
+
+## First milestone
+
+A five-line spatial app that does one fetch() against the Firebase URL and
+prints the result. Proves the network assumption; everything else is low-risk
+after that.
